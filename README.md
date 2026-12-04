@@ -53,6 +53,56 @@ curl --fail http://127.0.0.1:18321/api/auth/login \
 
 模拟样本含 12 个班次、三种参照片工况和未标记摆件。确认同加一个全局温度偏移时三个对比稳定，人工将生产温差拉远则主要相似度下降，容量不足可查看等待名单。
 
+## 两镜争议结案与校准块台账
+
+同一蜡模被两个镜头判成不同工况时生成争议件（按 `run` 内 `mold` 去重，每件只进一块）。错判率只用**两镜同拍的配对留出参照片**比较：同一参照工况组（显式 `pair_id`，或同 `shift_name+phase`）内两镜都有评分记录才入对，按精确分数比错判率；严格较低者为较准镜头，平手或配对证据缺失一律 `pending`（待查）。种子数据的留出券按 `position % 3` 使镜头与工况绑定，原始校准下没有跨镜头配对参照，故首屏 36 件全部待查，需先补录两镜同拍参照片。
+
+每个校准块只服务一个镜头、至多三件；领块时按“先尽量多排争议件”做计数最优装箱（满三块的 chunk 优先，同档按紧急度），块号在本 run 内连续。补录与领块在同一 per-run 事务咨询锁上串行，提交顺序即线性化点：领块先提交就冻结当时的 `rate_version`（原校准）发块，补录先入账则按新版本错判率发块；每个 claim、block、case 都留存当时的速率快照与参照片依据。
+
+结案规则：较准镜头的复测分类与其初判 `rbf_phase` 一致才 `closed`，并冻结结案读数（`accepted_reading`）、镜头、工况和 `decision.basis`；不一致置 `mismatch`，可随剩余块重新领块重排，旧块照扣。预算按 run 登记一次 `capacity`（0–500），`claimed_blocks` 累计已发块数，重排只消耗 `capacity-claimed` 的余块；已领块即使结案失败也不回补。领块与复测均支持 `Idempotency-Key`（复测也可用 body 的 `retest_id`），重试返回原结果、不重复扣块、不重复写事件；已结案件再提交复测返回 409 并保留原读数与依据。写操作需 analyst 或 reviewer，读接口任意已登录角色。
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/runs/{run_id}/disputes[?status=]` | 争议看板：案件状态、当前校准版本/速率、预算台账；未领案件附带当前校准的 `decision` 投影 |
+| `GET /api/runs/{run_id}/dispute-plan?capacity=N[&molds=a,b]` | 不落账的装箱预览与逐件裁决 |
+| `GET /api/runs/{run_id}/disputes/{case_ref}` | 回读单件（`case_ref` 为 mold 名或案件 UUID），含冻结初判、依据、块、复测与结案读数 |
+| `POST /api/runs/{run_id}/reference-photos` | 补录配对参照片（body `photos[]`，字段同四点读数加 `lens/shift_name/phase`，可选 `id/pair_id/coupon_id`），评分并递增校准版本；支持 `Idempotency-Key` |
+| `GET /api/runs/{run_id}/reference-photos` | 已补录参照片与评分 |
+| `GET /api/runs/{run_id}/calibration` | 当前版本、全局/配对速率、证据计数与台账 |
+| `POST /api/runs/{run_id}/camera-blocks/claims` | 领块发块；首单 body 必带 `capacity`，之后沿用登记预算（不一致 409）；可选 `molds` 子集；`Idempotency-Key` 幂等 |
+| `GET /api/runs/{run_id}/camera-blocks/ledger`（或 `/claims`） | 预算、全部已发块与领块记录 |
+| `POST /api/runs/{run_id}/disputes/{case_ref}/retest` | 较准镜头复测读数（`lens` 须等于裁决镜头），一致结案/不一致待重排；`Idempotency-Key` 幂等 |
+| `POST /api/disputes/{case_id}/retest` | 按案件 UUID 的等价复测入口 |
+
+补录样例（两镜同拍、每组三工况）：
+
+```bash
+curl --fail http://127.0.0.1:18321/api/runs/<run_id>/reference-photos \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: bf-shift-13' \
+  -d '{"photos":[
+    {"id":"bf-bal-a","lens":"spot_35mm","shift_name":"shift-13","phase":"balanced",
+     "pair_id":"pair-bal","lip_c":40,"base_c":40,"pocket_c":40,"reference_c":40},
+    {"id":"bf-bal-b","lens":"close_18mm","shift_name":"shift-13","phase":"balanced",
+     "pair_id":"pair-bal","lip_c":40,"base_c":40,"pocket_c":40,"reference_c":40}
+  ]}'
+```
+
+领块与复测：
+
+```bash
+curl --fail -X POST http://127.0.0.1:18321/api/runs/<run_id>/camera-blocks/claims \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: claim-shift-10' -d '{"capacity":10}'
+
+curl --fail -X POST http://127.0.0.1:18321/api/runs/<run_id>/disputes/ornament-01/retest \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: retest-ornament-01' \
+  -d '{"lens":"close_18mm","lip_c":40,"base_c":40,"pocket_c":47,"reference_c":38.8333}'
+```
+
+规则内核在 `backend/src/domain/disputes.py`（纯函数，`backend/tests/test_dispute_rules.py` 覆盖），事务与表结构在 `backend/src/services/disputes.py`、`backend/src/models/disputes.py`、`backend/migrations/002_dispute_workflow.sql` 与 `backend/src/routes/disputes.py`。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
